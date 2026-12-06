@@ -12,8 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 st.set_page_config(
-    page_title="Password Hash Strength Assessment",
-    page_icon="🔐",
+    page_title="Password Hash Strength Analyzer",
     layout="wide",
 )
 
@@ -41,7 +40,7 @@ def load_data():
     df["last_rotated_dt"] = pd.to_datetime(df["last_rotated_ts"])
     df["rotation_month"] = df["last_rotated_dt"].dt.to_period("M").astype(str)
     df["salted_label"] = df["is_salted"].map({1: "Salted", 0: "Unsalted"})
-    df["privileged_label"] = df["is_privileged"].map({1: "Admin / Privileged", 0: "Standard"})
+    df["privileged_label"] = df["is_privileged"].map({1: "Admin", 0: "Standard"})
     return df
 
 
@@ -80,7 +79,7 @@ def format_duration(seconds: float) -> str:
         return f"{years / 1_000:.1f}K years"
     if years < 1_000_000_000:
         return f"{years / 1_000_000:.1f}M years"
-    return "1B+ years (Practically Uncrackable)"
+    return "1B+ years"
 
 
 def analyze_hash_string(raw_hash: str) -> dict:
@@ -92,18 +91,18 @@ def analyze_hash_string(raw_hash: str) -> dict:
         mem_mib = mem_kib / 1024
         if mem_mib >= 19:
             return {
-                "algo": "Argon2id / Argon2",
+                "algo": "Argon2id",
                 "level": "success",
-                "verdict": "OWASP Recommended (PASS)",
-                "detail": f"Memory-hard salted KDF detected (~{mem_mib:.1f} MiB memory).",
-                "fix": "No migration required. Keep current Argon2id parameters.",
+                "verdict": "OWASP Recommended (Pass)",
+                "detail": f"Memory-hard salted hash detected (~{mem_mib:.1f} MiB memory).",
+                "fix": "No change needed.",
             }
         return {
-            "algo": "Argon2 (Low Memory Parameter)",
+            "algo": "Argon2 (Low Memory)",
             "level": "warning",
-            "verdict": "Below OWASP Baseline (WARN)",
-            "detail": f"Detected Argon2 format, but memory cost ({mem_mib:.1f} MiB) is below the 19 MiB OWASP minimum.",
-            "fix": "Increase Argon2id memory to at least 19 MiB (m=19456) with iterations t>=2.",
+            "verdict": "Low Memory Setting (Warn)",
+            "detail": f"Memory cost ({mem_mib:.1f} MiB) is under the 19 MiB OWASP baseline.",
+            "fix": "Set Argon2id memory to at least 19 MiB (m=19456).",
         }
 
     if re.match(r"^\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{53}$", h):
@@ -112,16 +111,16 @@ def analyze_hash_string(raw_hash: str) -> dict:
             return {
                 "algo": f"bcrypt (cost={cost})",
                 "level": "success",
-                "verdict": "OWASP Compliant (PASS)",
-                "detail": f"Adaptive salted hash with work factor {cost} (2^{cost} rounds).",
-                "fix": "Compliant. Consider cost 12 or migrating new systems to Argon2id.",
+                "verdict": "OWASP Compliant (Pass)",
+                "detail": f"Salted adaptive hash with cost factor {cost}.",
+                "fix": "Safe to use. Cost 12 or Argon2id is preferred for new apps.",
             }
         return {
             "algo": f"bcrypt (cost={cost})",
             "level": "warning",
-            "verdict": "Weak Work Factor (FAIL - R3)",
-            "detail": f"bcrypt cost {cost} is below the OWASP minimum baseline of 10.",
-            "fix": "Increase bcrypt cost factor to >= 10 (recommended 12) and rehash on next login.",
+            "verdict": "Low Work Factor (Fail - R3)",
+            "detail": f"Cost {cost} is below the minimum recommended value of 10.",
+            "fix": "Increase bcrypt cost to at least 10 or 12.",
         }
 
     if h.startswith(("pbkdf2:sha256:", "$pbkdf2-sha256$")):
@@ -131,98 +130,110 @@ def analyze_hash_string(raw_hash: str) -> dict:
             return {
                 "algo": f"PBKDF2-SHA256 ({iters:,} iterations)",
                 "level": "success",
-                "verdict": "OWASP Compliant (PASS)",
-                "detail": "Salted PBKDF2-SHA256 meets OWASP 600,000+ iteration guideline.",
-                "fix": "Compliant. For GPU/ASIC resistance, consider Argon2id for future upgrades.",
+                "verdict": "OWASP Compliant (Pass)",
+                "detail": "Meets the 600,000+ iteration guideline.",
+                "fix": "Safe for current use.",
             }
         return {
             "algo": f"PBKDF2-SHA256 ({iters:,} iterations)",
             "level": "warning",
-            "verdict": "Low Iterations (FAIL - R3)",
-            "detail": f"Iteration count ({iters:,}) is below the OWASP 600,000 minimum.",
-            "fix": "Raise PBKDF2-SHA256 iterations to >= 600,000 or migrate to Argon2id / bcrypt.",
+            "verdict": "Low Iterations (Fail - R3)",
+            "detail": f"Iteration count ({iters:,}) is under 600,000.",
+            "fix": "Increase iterations to 600,000+ or switch to bcrypt/Argon2id.",
         }
 
     if re.fullmatch(r"[0-9a-fA-F]{32}", h):
         return {
             "algo": "MD5 (32-char hex)",
             "level": "error",
-            "verdict": "Critical Vulnerability (FAIL - R1)",
-            "detail": "MD5 is cryptographically broken and cracks at ~164 Billion hashes/sec on modern GPUs.",
-            "fix": "Immediately migrate to Argon2id or bcrypt (cost >= 12) with per-user random salts.",
+            "verdict": "Weak Hash (Fail - R1)",
+            "detail": "MD5 is broken and very fast on GPUs (~164B hashes/sec).",
+            "fix": "Migrate to Argon2id or bcrypt with random per-user salt.",
         }
 
     if re.fullmatch(r"[0-9a-fA-F]{40}", h):
         return {
             "algo": "SHA-1 (40-char hex)",
             "level": "error",
-            "verdict": "Critical Vulnerability (FAIL - R1)",
-            "detail": "SHA-1 is deprecated, fast (~50 Billion hashes/sec), and vulnerable to rainbow tables when unsalted.",
-            "fix": "Replace with Argon2id or bcrypt (cost >= 12) and force password rotation for privileged users.",
+            "verdict": "Weak Hash (Fail - R1)",
+            "detail": "SHA-1 is deprecated and cracks fast (~50B hashes/sec).",
+            "fix": "Switch to Argon2id or bcrypt and rotate affected passwords.",
         }
 
     if re.fullmatch(r"[0-9a-fA-F]{64}", h):
         return {
             "algo": "Raw SHA-256 (64-char hex)",
             "level": "error",
-            "verdict": "Non-Compliant Fast Hash (FAIL - R1)",
-            "detail": "Raw SHA-256 is a general-purpose digest (~22 Billion hashes/sec), not a password KDF.",
-            "fix": "Wrap password storage with Argon2id, bcrypt, or PBKDF2-SHA256 (>= 600K iterations) + unique salt.",
+            "verdict": "Fast General Hash (Fail - R1)",
+            "detail": "Raw SHA-256 is not designed for password storage (~22B hashes/sec).",
+            "fix": "Use PBKDF2-SHA256 (600K+ iters), bcrypt, or Argon2id with salt.",
         }
 
     if re.fullmatch(r"[0-9a-fA-F]{128}", h):
         return {
             "algo": "Raw SHA-512 (128-char hex)",
             "level": "error",
-            "verdict": "Non-Compliant Fast Hash (FAIL - R1)",
-            "detail": "Raw SHA-512 is still too fast for password hashing without key stretching and salting.",
-            "fix": "Migrate to Argon2id or bcrypt with per-account cryptographic salt.",
+            "verdict": "Fast General Hash (Fail - R1)",
+            "detail": "Raw SHA-512 lacks key stretching and salting.",
+            "fix": "Move to Argon2id or bcrypt.",
         }
 
     return {
-        "algo": "Unknown / Custom Format",
+        "algo": "Unknown Format",
         "level": "info",
-        "verdict": "Unrecognized Hash Format",
-        "detail": "Input did not match standard MD5, SHA-1, SHA-256, SHA-512, PBKDF2, bcrypt, or Argon2id patterns.",
-        "fix": "Verify full hash string format (e.g., 32/40/64 hex chars or modular crypt format starting with $).",
+        "verdict": "Not Recognized",
+        "detail": "Input does not match standard MD5, SHA-1, SHA-256, PBKDF2, bcrypt, or Argon2id formats.",
+        "fix": "Paste a valid hex digest or modular crypt hash string.",
     }
 
 
 df = load_data()
 
-st.title("🔐 Password Hash Strength Assessment Dashboard")
-st.caption("OWASP / NIST Enterprise Credential Audit — 100K Synthetic Accounts + Live Hash Tester")
+# Sidebar with project info and department filter
+st.sidebar.header("Project Info")
+st.sidebar.write("Student: Aryan Gupta")
+st.sidebar.write("Section: ECE-A")
+st.sidebar.write("Roll No: 2500320310032")
+st.sidebar.divider()
+selected_depts = st.sidebar.multiselect(
+    "Filter Overview & Analysis by Department",
+    options=sorted(df["department"].unique()),
+    default=[],
+)
+view_df = df[df["department"].isin(selected_depts)] if selected_depts else df
+
+st.title("Password Hash Strength Analyzer")
+st.caption("Audit of 65,000 password hashes using Python, Oracle SQL, and Streamlit")
 
 tab1, tab2, tab3, tab4 = st.tabs([
-    "1. Executive Security Overview",
-    "2. Algorithm & Rule Analysis",
-    "3. Vulnerable Accounts Audit",
-    "4. Live Password & Hash Tester",
+    "1. Security Overview",
+    "2. Algorithm & Rules",
+    "3. Vulnerable Accounts",
+    "4. Live Hash Tester",
 ])
 
-# ==========================================
-# PAGE 1: EXECUTIVE SECURITY OVERVIEW
-# ==========================================
+# Tab 1: Overview
 with tab1:
-    total_accounts = len(df)
-    vuln_hashes = int(df["is_vulnerable"].sum())
-    compliance_pct = (1 - vuln_hashes / total_accounts) * 100
-    unsalted_pct = (df["is_salted"] == 0).mean() * 100
-    reused_accounts = int((df["hash_reuse_count"] > 1).sum())
-    crit_admin = int(df["rule4_stale_privileged"].sum())
+    total_accounts = len(view_df)
+    denom = max(total_accounts, 1)
+    vuln_hashes = int(view_df["is_vulnerable"].sum())
+    compliance_pct = (1 - vuln_hashes / denom) * 100
+    unsalted_pct = (view_df["is_salted"] == 0).mean() * 100 if total_accounts else 0
+    reused_accounts = int((view_df["hash_reuse_count"] > 1).sum())
+    crit_admin = int(view_df["rule4_stale_privileged"].sum())
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Total Accounts", f"{total_accounts/1000:.0f}K")
-    c2.metric("Vulnerable Hashes", f"{vuln_hashes/1000:.1f}K")
-    c3.metric("OWASP Compliance %", f"{compliance_pct:.2f}%")
-    c4.metric("Unsalted Rate %", f"{unsalted_pct:.2f}%")
-    c5.metric("Reused Hash Accounts", f"{reused_accounts/1000:.1f}K")
-    c6.metric("Critical Admin Risk", f"{crit_admin:,}")
+    c1.metric("Accounts Audited", f"{total_accounts:,}")
+    c2.metric("Vulnerable Hashes", f"{vuln_hashes:,}")
+    c3.metric("OWASP Compliance", f"{compliance_pct:.2f}%")
+    c4.metric("Unsalted Rate", f"{unsalted_pct:.2f}%")
+    c5.metric("Duplicate Hashes", f"{reused_accounts:,}")
+    c6.metric("Admin Risk", f"{crit_admin:,}")
 
     st.divider()
 
     monthly = (
-        df.groupby("rotation_month", as_index=False)
+        view_df.groupby("rotation_month", as_index=False)
         .agg(
             total_rotated=("account_id", "count"),
             vulnerable=("is_vulnerable", "sum"),
@@ -235,8 +246,8 @@ with tab1:
         go.Bar(
             x=monthly["rotation_month"],
             y=monthly["total_rotated"],
-            name="Total Rotated Accounts",
-            marker_color="#1f77b4",
+            name="Total Rotated",
+            marker_color="#0f766e",
         )
     )
     fig_trend.add_trace(
@@ -245,33 +256,31 @@ with tab1:
             y=monthly["vulnerable"],
             name="Vulnerable Hashes",
             mode="lines+markers",
-            line=dict(color="#e63946", width=3),
+            line=dict(color="#ea580c", width=3),
         )
     )
     fig_trend.update_layout(
-        title="Monthly Password Rotations vs. Vulnerable Hashes",
-        xaxis_title="Rotation Month",
-        yaxis_title="Account Count",
+        title="Monthly Password Rotations vs Vulnerable Hashes",
+        xaxis_title="Month",
+        yaxis_title="Accounts",
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        height=450,
+        height=440,
     )
     st.plotly_chart(fig_trend, use_container_width=True)
 
-# ==========================================
-# PAGE 2: ALGORITHM & RULE ANALYSIS
-# ==========================================
+# Tab 2: Algorithm & Rules
 with tab2:
     left_col, right_col = st.columns(2)
 
     with left_col:
-        st.subheader("Triggered Security Rules (Excluding Compliant)")
+        st.subheader("Triggered Security Rules")
         rule_df = (
-            df[df["triggered_rules"] != "Compliant"]
+            view_df[view_df["triggered_rules"] != "Compliant"]
             .groupby("triggered_rules", as_index=False)
             .agg(
                 Total_Accounts=("account_id", "count"),
-                Privileged_Exposed=("is_privileged", "sum"),
+                Admin_Exposed=("is_privileged", "sum"),
             )
             .sort_values("Total_Accounts", ascending=True)
             .tail(10)
@@ -283,42 +292,42 @@ with tab2:
                 x=rule_df["Total_Accounts"],
                 name="Total Flagged",
                 orientation="h",
-                marker_color="#1f77b4",
+                marker_color="#0f766e",
             )
         )
         fig_rules.add_trace(
             go.Bar(
                 y=rule_df["triggered_rules"],
-                x=rule_df["Privileged_Exposed"],
-                name="Privileged Exposed",
+                x=rule_df["Admin_Exposed"],
+                name="Admin Exposed",
                 orientation="h",
-                marker_color="#e63946",
+                marker_color="#ea580c",
             )
         )
         fig_rules.update_layout(
             barmode="group",
-            xaxis_title="Account Count",
+            xaxis_title="Accounts",
             yaxis_title="",
-            height=460,
+            height=450,
             legend=dict(orientation="h", y=1.05),
         )
         st.plotly_chart(fig_rules, use_container_width=True)
 
     with right_col:
-        st.subheader("Vulnerability Drill-Down")
+        st.subheader("Vulnerability Breakdown")
         drill_level = st.radio(
-            "View By:",
-            ["Department", "Application", "Algorithm"],
+            "Group By:",
+            ["Department", "Portal", "Algorithm"],
             horizontal=True,
         )
         col_map = {
             "Department": "department",
-            "Application": "app_name",
+            "Portal": "app_name",
             "Algorithm": "algo_name",
         }
         group_col = col_map[drill_level]
         drill_df = (
-            df[df["is_vulnerable"] == 1]
+            view_df[view_df["is_vulnerable"] == 1]
             .groupby(group_col, as_index=False)
             .agg(Vulnerable_Hashes=("account_id", "count"))
             .sort_values("Vulnerable_Hashes", ascending=True)
@@ -329,8 +338,8 @@ with tab2:
             y=group_col,
             orientation="h",
             color="Vulnerable_Hashes",
-            color_continuous_scale="Blues",
-            height=420,
+            color_continuous_scale="Teal",
+            height=410,
         )
         fig_drill.update_layout(
             xaxis_title="Vulnerable Hashes",
@@ -340,9 +349,9 @@ with tab2:
         st.plotly_chart(fig_drill, use_container_width=True)
 
     st.divider()
-    st.subheader("Estimated GPU Crack Time Distribution by Algorithm")
+    st.subheader("Estimated GPU Crack Time by Algorithm")
     crack_df = (
-        df.groupby(["algo_name", "est_crack_time_label"], as_index=False)
+        view_df.groupby(["algo_name", "est_crack_time_label"], as_index=False)
         .size()
         .rename(columns={"size": "Account_Count"})
     )
@@ -352,23 +361,21 @@ with tab2:
         y="Account_Count",
         color="est_crack_time_label",
         barmode="stack",
-        height=380,
+        height=370,
     )
-    fig_crack.update_layout(xaxis_title="Hash Algorithm", yaxis_title="Accounts")
+    fig_crack.update_layout(xaxis_title="Algorithm", yaxis_title="Accounts")
     st.plotly_chart(fig_crack, use_container_width=True)
 
-# ==========================================
-# PAGE 3: VULNERABLE ACCOUNTS AUDIT
-# ==========================================
+# Tab 3: Vulnerable Accounts Table
 with tab3:
-    st.subheader("Interactive Credential Audit Table")
+    st.subheader("Vulnerable Accounts Audit Table")
 
     f1, f2, f3, f4 = st.columns(4)
     sel_algo = f1.multiselect("Algorithm", sorted(df["algo_name"].unique()))
     sel_salt = f2.selectbox("Salted Status", ["All", "Unsalted", "Salted"])
     sel_dept = f3.multiselect("Department", sorted(df["department"].unique()))
     sel_rule = f4.multiselect(
-        "Triggered Rules",
+        "Rule Flagged",
         sorted(df[df["is_vulnerable"] == 1]["triggered_rules"].unique()),
     )
 
@@ -382,7 +389,7 @@ with tab3:
     if sel_rule:
         filtered = filtered[filtered["triggered_rules"].isin(sel_rule)]
 
-    st.write(f"Showing top 500 of **{len(filtered):,}** matching vulnerable accounts:")
+    st.write(f"Showing top 500 of **{len(filtered):,}** matching accounts:")
     audit_cols = [
         "account_id",
         "app_name",
@@ -395,28 +402,25 @@ with tab3:
         "privileged_label",
         "last_rotated_ts",
     ]
-    st.dataframe(filtered[audit_cols].head(500), use_container_width=True, height=450)
+    st.dataframe(filtered[audit_cols].head(500), use_container_width=True, height=440)
 
     csv_export = filtered[audit_cols].head(5000).to_csv(index=False).encode("utf-8")
     st.download_button(
-        "Download Filtered Audit CSV (up to 5,000 rows)",
+        "Download Filtered CSV (up to 5,000 rows)",
         data=csv_export,
-        file_name="filtered_vulnerable_accounts.csv",
+        file_name="vulnerable_accounts_filtered.csv",
         mime="text/csv",
     )
 
-# ==========================================
-# PAGE 4: LIVE PASSWORD & HASH TESTER
-# ==========================================
+# Tab 4: Live Password & Hash Tester
 with tab4:
     sim_col, check_col = st.columns(2, gap="large")
 
-    # --- Left Panel: Live Password Strength & Hash Simulator ---
     with sim_col:
-        st.subheader("Live Password Strength & Hash Simulator")
-        st.caption("Type any sample password (never enter your real password) to compare hashing security.")
+        st.subheader("Password Strength & Hash Simulator")
+        st.caption("Enter any test password (do not enter real passwords) to compare hash strength.")
 
-        sample_pwd = st.text_input("Sample Password", value="Admin@2026!", key="sim_pwd_input")
+        sample_pwd = st.text_input("Test Password", value="Campus@2026!", key="sim_pwd_input")
 
         if sample_pwd:
             entropy = estimate_entropy(sample_pwd)
@@ -432,9 +436,8 @@ with tab4:
             m1, m2, m3 = st.columns(3)
             m1.metric("Length", f"{len(sample_pwd)} chars")
             m2.metric("Entropy", f"{entropy:.1f} bits")
-            m3.metric("Strength", rating)
+            m3.metric("Rating", rating)
 
-            # Generate real hashes using Python standard library
             pwd_bytes = sample_pwd.encode("utf-8")
             md5_hex = hashlib.md5(pwd_bytes).hexdigest()
             sha1_hex = hashlib.sha1(pwd_bytes).hexdigest()
@@ -444,7 +447,7 @@ with tab4:
                 "sha256", pwd_bytes, salt_hex.encode("utf-8"), 600_000
             ).hex()
 
-            st.markdown("**Generated Sample Hashes**")
+            st.markdown("**Generated Hashes**")
             st.code(
                 f"MD5 (Unsalted):     {md5_hex}\n"
                 f"SHA-1 (Unsalted):   {sha1_hex}\n"
@@ -453,51 +456,49 @@ with tab4:
                 language="text",
             )
 
-            # Side-by-side offline GPU crack time comparison
             keyspace_half = 0.5 * (2.0 ** entropy)
             benchmarks = [
-                ("MD5 (Unsalted)",              1.64e11,                "Non-Compliant"),
-                ("SHA-1 (Unsalted)",            5.00e10,                "Non-Compliant"),
-                ("SHA-256 (Unsalted)",          2.20e10,                "Non-Compliant"),
-                ("PBKDF2-SHA256 (600K iters)",  1.00e10 / 600_000,      "OWASP Compliant"),
-                ("bcrypt (cost = 12)",          1.80e5 / (2 ** 7),      "OWASP Compliant"),
-                ("Argon2id (19 MiB)",           1.50e4,                 "OWASP Recommended"),
+                ("MD5 (Unsalted)",             1.64e11,           "Non-Compliant"),
+                ("SHA-1 (Unsalted)",           5.00e10,           "Non-Compliant"),
+                ("SHA-256 (Unsalted)",         2.20e10,           "Non-Compliant"),
+                ("PBKDF2-SHA256 (600K iters)", 1.00e10 / 600_000, "OWASP Compliant"),
+                ("bcrypt (cost = 12)",         1.80e5 / (2 ** 7), "OWASP Compliant"),
+                ("Argon2id (19 MiB)",          1.50e4,            "OWASP Recommended"),
             ]
             comp_rows = [
                 {
                     "Algorithm": name,
                     "Est. Offline GPU Crack Time": format_duration(keyspace_half / speed),
-                    "OWASP Status": status,
+                    "Status": status,
                 }
                 for name, speed, status in benchmarks
             ]
-            st.markdown("**Estimated Offline GPU Crack Time Comparison**")
+            st.markdown("**Offline GPU Crack Time Comparison**")
             st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
 
-    # --- Right Panel: Hash Format & Risk Checker ---
     with check_col:
-        st.subheader("Hash Format & OWASP Risk Checker")
-        st.caption("Paste any hash string (or pick a preset example) to detect its algorithm and compliance risk.")
+        st.subheader("Hash Format & Risk Checker")
+        st.caption("Paste a hash string or select a sample to check its algorithm and security level.")
 
         presets = {
-            "Custom (Paste Your Own)": "",
-            "MD5 Example (Broken)": "5f4dcc3b5aa765d61d8327deb882cf99",
-            "SHA-256 Example (Fast Unsalted)": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "bcrypt Cost 8 Example (Weak Work Factor)": "$2b$08$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234",
-            "bcrypt Cost 12 Example (OWASP Pass)": "$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234",
-            "Argon2id Example (OWASP Recommended)": "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+            "Custom Input": "",
+            "MD5 Sample": "5f4dcc3b5aa765d61d8327deb882cf99",
+            "SHA-256 Sample": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "bcrypt Cost 8 Sample": "$2b$08$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234",
+            "bcrypt Cost 12 Sample": "$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234",
+            "Argon2id Sample": "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
         }
-        selected_preset = st.selectbox("Quick Demo Presets", list(presets.keys()))
+        selected_preset = st.selectbox("Sample Hashes", list(presets.keys()))
         hash_input = st.text_area(
-            "Hash String to Inspect",
+            "Hash String",
             value=presets[selected_preset],
             height=90,
-            placeholder="Paste an MD5, SHA-1, SHA-256, PBKDF2, bcrypt ($2b$...), or Argon2id ($argon2id$...) hash...",
+            placeholder="Paste MD5, SHA-1, SHA-256, PBKDF2, bcrypt, or Argon2id hash...",
         )
 
         if hash_input.strip():
             result = analyze_hash_string(hash_input)
-            msg = f"**{result['verdict']}** — Detected: `{result['algo']}`"
+            msg = f"**{result['verdict']}** - Detected: `{result['algo']}`"
             if result["level"] == "success":
                 st.success(msg)
             elif result["level"] == "warning":
@@ -507,5 +508,5 @@ with tab4:
             else:
                 st.info(msg)
 
-            st.markdown(f"**Analysis:** {result['detail']}")
-            st.markdown(f"**Recommended Action:** {result['fix']}")
+            st.markdown(f"**Details:** {result['detail']}")
+            st.markdown(f"**Suggestion:** {result['fix']}")
