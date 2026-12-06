@@ -1,4 +1,5 @@
 # Password Hash Strength Assessment
+**Live Interactive Dashboard:** https://password-hash-strength-assessment-jurc7mty8duwjxaaqgkaob.streamlit.app/
 
 End-to-end cybersecurity credential auditing pipeline built using **Python**, **Oracle SQL**, and **Streamlit + Plotly** to assess password hash strength against **OWASP / NIST** storage guidelines across 100K synthetic enterprise accounts.
 
