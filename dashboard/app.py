@@ -1,4 +1,11 @@
+import hashlib
+import math
+import re
+import secrets
+import subprocess
+import sys
 from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -16,6 +23,12 @@ DATA_DIR = BASE_DIR / "data"
 
 @st.cache_data
 def load_data():
+    if not (DATA_DIR / "fact_hash_audit.csv").exists():
+        subprocess.run(
+            [sys.executable, str(BASE_DIR / "src" / "generate_and_assess.py")],
+            check=True,
+        )
+
     fact = pd.read_csv(DATA_DIR / "fact_hash_audit.csv")
     dim_app = pd.read_csv(DATA_DIR / "dim_application.csv")
     dim_algo = pd.read_csv(DATA_DIR / "dim_hash_algo.csv")
@@ -32,15 +45,159 @@ def load_data():
     return df
 
 
+def estimate_entropy(password: str) -> float:
+    if not password:
+        return 0.0
+    pool = 0
+    if re.search(r"[a-z]", password):
+        pool += 26
+    if re.search(r"[A-Z]", password):
+        pool += 26
+    if re.search(r"[0-9]", password):
+        pool += 10
+    if re.search(r"[^a-zA-Z0-9]", password):
+        pool += 32
+    return round(len(password) * math.log2(max(pool, 1)), 2)
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 0.001:
+        return "Instant (< 1 ms)"
+    if seconds < 1:
+        return f"{seconds * 1000:.1f} ms"
+    if seconds < 60:
+        return f"{seconds:.1f} seconds"
+    if seconds < 3600:
+        return f"{seconds / 60:.1f} minutes"
+    if seconds < 86400:
+        return f"{seconds / 3600:.1f} hours"
+    if seconds < 86400 * 365:
+        return f"{seconds / 86400:.1f} days"
+    years = seconds / (86400 * 365)
+    if years < 1_000:
+        return f"{years:.1f} years"
+    if years < 1_000_000:
+        return f"{years / 1_000:.1f}K years"
+    if years < 1_000_000_000:
+        return f"{years / 1_000_000:.1f}M years"
+    return "1B+ years (Practically Uncrackable)"
+
+
+def analyze_hash_string(raw_hash: str) -> dict:
+    h = raw_hash.strip()
+
+    if h.startswith(("$argon2id$", "$argon2i$", "$argon2d$")):
+        mem_match = re.search(r"m=(\d+)", h)
+        mem_kib = int(mem_match.group(1)) if mem_match else 0
+        mem_mib = mem_kib / 1024
+        if mem_mib >= 19:
+            return {
+                "algo": "Argon2id / Argon2",
+                "level": "success",
+                "verdict": "OWASP Recommended (PASS)",
+                "detail": f"Memory-hard salted KDF detected (~{mem_mib:.1f} MiB memory).",
+                "fix": "No migration required. Keep current Argon2id parameters.",
+            }
+        return {
+            "algo": "Argon2 (Low Memory Parameter)",
+            "level": "warning",
+            "verdict": "Below OWASP Baseline (WARN)",
+            "detail": f"Detected Argon2 format, but memory cost ({mem_mib:.1f} MiB) is below the 19 MiB OWASP minimum.",
+            "fix": "Increase Argon2id memory to at least 19 MiB (m=19456) with iterations t>=2.",
+        }
+
+    if re.match(r"^\$2[aby]\$(\d{2})\$[./A-Za-z0-9]{53}$", h):
+        cost = int(h.split("$")[2])
+        if cost >= 10:
+            return {
+                "algo": f"bcrypt (cost={cost})",
+                "level": "success",
+                "verdict": "OWASP Compliant (PASS)",
+                "detail": f"Adaptive salted hash with work factor {cost} (2^{cost} rounds).",
+                "fix": "Compliant. Consider cost 12 or migrating new systems to Argon2id.",
+            }
+        return {
+            "algo": f"bcrypt (cost={cost})",
+            "level": "warning",
+            "verdict": "Weak Work Factor (FAIL - R3)",
+            "detail": f"bcrypt cost {cost} is below the OWASP minimum baseline of 10.",
+            "fix": "Increase bcrypt cost factor to >= 10 (recommended 12) and rehash on next login.",
+        }
+
+    if h.startswith(("pbkdf2:sha256:", "$pbkdf2-sha256$")):
+        iter_match = re.search(r"(\d{4,7})", h)
+        iters = int(iter_match.group(1)) if iter_match else 0
+        if iters >= 600_000:
+            return {
+                "algo": f"PBKDF2-SHA256 ({iters:,} iterations)",
+                "level": "success",
+                "verdict": "OWASP Compliant (PASS)",
+                "detail": "Salted PBKDF2-SHA256 meets OWASP 600,000+ iteration guideline.",
+                "fix": "Compliant. For GPU/ASIC resistance, consider Argon2id for future upgrades.",
+            }
+        return {
+            "algo": f"PBKDF2-SHA256 ({iters:,} iterations)",
+            "level": "warning",
+            "verdict": "Low Iterations (FAIL - R3)",
+            "detail": f"Iteration count ({iters:,}) is below the OWASP 600,000 minimum.",
+            "fix": "Raise PBKDF2-SHA256 iterations to >= 600,000 or migrate to Argon2id / bcrypt.",
+        }
+
+    if re.fullmatch(r"[0-9a-fA-F]{32}", h):
+        return {
+            "algo": "MD5 (32-char hex)",
+            "level": "error",
+            "verdict": "Critical Vulnerability (FAIL - R1)",
+            "detail": "MD5 is cryptographically broken and cracks at ~164 Billion hashes/sec on modern GPUs.",
+            "fix": "Immediately migrate to Argon2id or bcrypt (cost >= 12) with per-user random salts.",
+        }
+
+    if re.fullmatch(r"[0-9a-fA-F]{40}", h):
+        return {
+            "algo": "SHA-1 (40-char hex)",
+            "level": "error",
+            "verdict": "Critical Vulnerability (FAIL - R1)",
+            "detail": "SHA-1 is deprecated, fast (~50 Billion hashes/sec), and vulnerable to rainbow tables when unsalted.",
+            "fix": "Replace with Argon2id or bcrypt (cost >= 12) and force password rotation for privileged users.",
+        }
+
+    if re.fullmatch(r"[0-9a-fA-F]{64}", h):
+        return {
+            "algo": "Raw SHA-256 (64-char hex)",
+            "level": "error",
+            "verdict": "Non-Compliant Fast Hash (FAIL - R1)",
+            "detail": "Raw SHA-256 is a general-purpose digest (~22 Billion hashes/sec), not a password KDF.",
+            "fix": "Wrap password storage with Argon2id, bcrypt, or PBKDF2-SHA256 (>= 600K iterations) + unique salt.",
+        }
+
+    if re.fullmatch(r"[0-9a-fA-F]{128}", h):
+        return {
+            "algo": "Raw SHA-512 (128-char hex)",
+            "level": "error",
+            "verdict": "Non-Compliant Fast Hash (FAIL - R1)",
+            "detail": "Raw SHA-512 is still too fast for password hashing without key stretching and salting.",
+            "fix": "Migrate to Argon2id or bcrypt with per-account cryptographic salt.",
+        }
+
+    return {
+        "algo": "Unknown / Custom Format",
+        "level": "info",
+        "verdict": "Unrecognized Hash Format",
+        "detail": "Input did not match standard MD5, SHA-1, SHA-256, SHA-512, PBKDF2, bcrypt, or Argon2id patterns.",
+        "fix": "Verify full hash string format (e.g., 32/40/64 hex chars or modular crypt format starting with $).",
+    }
+
+
 df = load_data()
 
 st.title("🔐 Password Hash Strength Assessment Dashboard")
-st.caption("OWASP / NIST Enterprise Credential Audit — 100K Synthetic Accounts")
+st.caption("OWASP / NIST Enterprise Credential Audit — 100K Synthetic Accounts + Live Hash Tester")
 
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "1. Executive Security Overview",
     "2. Algorithm & Rule Analysis",
     "3. Vulnerable Accounts Audit",
+    "4. Live Password & Hash Tester",
 ])
 
 # ==========================================
@@ -247,3 +404,108 @@ with tab3:
         file_name="filtered_vulnerable_accounts.csv",
         mime="text/csv",
     )
+
+# ==========================================
+# PAGE 4: LIVE PASSWORD & HASH TESTER
+# ==========================================
+with tab4:
+    sim_col, check_col = st.columns(2, gap="large")
+
+    # --- Left Panel: Live Password Strength & Hash Simulator ---
+    with sim_col:
+        st.subheader("Live Password Strength & Hash Simulator")
+        st.caption("Type any sample password (never enter your real password) to compare hashing security.")
+
+        sample_pwd = st.text_input("Sample Password", value="Admin@2026!", key="sim_pwd_input")
+
+        if sample_pwd:
+            entropy = estimate_entropy(sample_pwd)
+            if entropy < 35:
+                rating = "Weak"
+            elif entropy < 55:
+                rating = "Moderate"
+            elif entropy < 75:
+                rating = "Strong"
+            else:
+                rating = "Very Strong"
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Length", f"{len(sample_pwd)} chars")
+            m2.metric("Entropy", f"{entropy:.1f} bits")
+            m3.metric("Strength", rating)
+
+            # Generate real hashes using Python standard library
+            pwd_bytes = sample_pwd.encode("utf-8")
+            md5_hex = hashlib.md5(pwd_bytes).hexdigest()
+            sha1_hex = hashlib.sha1(pwd_bytes).hexdigest()
+            sha256_hex = hashlib.sha256(pwd_bytes).hexdigest()
+            salt_hex = secrets.token_hex(8)
+            pbkdf2_hex = hashlib.pbkdf2_hmac(
+                "sha256", pwd_bytes, salt_hex.encode("utf-8"), 600_000
+            ).hex()
+
+            st.markdown("**Generated Sample Hashes**")
+            st.code(
+                f"MD5 (Unsalted):     {md5_hex}\n"
+                f"SHA-1 (Unsalted):   {sha1_hex}\n"
+                f"SHA-256 (Unsalted): {sha256_hex}\n"
+                f"PBKDF2-SHA256:      pbkdf2:sha256:600000${salt_hex}${pbkdf2_hex[:32]}...",
+                language="text",
+            )
+
+            # Side-by-side offline GPU crack time comparison
+            keyspace_half = 0.5 * (2.0 ** entropy)
+            benchmarks = [
+                ("MD5 (Unsalted)",              1.64e11,                "Non-Compliant"),
+                ("SHA-1 (Unsalted)",            5.00e10,                "Non-Compliant"),
+                ("SHA-256 (Unsalted)",          2.20e10,                "Non-Compliant"),
+                ("PBKDF2-SHA256 (600K iters)",  1.00e10 / 600_000,      "OWASP Compliant"),
+                ("bcrypt (cost = 12)",          1.80e5 / (2 ** 7),      "OWASP Compliant"),
+                ("Argon2id (19 MiB)",           1.50e4,                 "OWASP Recommended"),
+            ]
+            comp_rows = [
+                {
+                    "Algorithm": name,
+                    "Est. Offline GPU Crack Time": format_duration(keyspace_half / speed),
+                    "OWASP Status": status,
+                }
+                for name, speed, status in benchmarks
+            ]
+            st.markdown("**Estimated Offline GPU Crack Time Comparison**")
+            st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+
+    # --- Right Panel: Hash Format & Risk Checker ---
+    with check_col:
+        st.subheader("Hash Format & OWASP Risk Checker")
+        st.caption("Paste any hash string (or pick a preset example) to detect its algorithm and compliance risk.")
+
+        presets = {
+            "Custom (Paste Your Own)": "",
+            "MD5 Example (Broken)": "5f4dcc3b5aa765d61d8327deb882cf99",
+            "SHA-256 Example (Fast Unsalted)": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "bcrypt Cost 8 Example (Weak Work Factor)": "$2b$08$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234",
+            "bcrypt Cost 12 Example (OWASP Pass)": "$2b$12$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234",
+            "Argon2id Example (OWASP Recommended)": "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+        }
+        selected_preset = st.selectbox("Quick Demo Presets", list(presets.keys()))
+        hash_input = st.text_area(
+            "Hash String to Inspect",
+            value=presets[selected_preset],
+            height=90,
+            placeholder="Paste an MD5, SHA-1, SHA-256, PBKDF2, bcrypt ($2b$...), or Argon2id ($argon2id$...) hash...",
+        )
+
+        if hash_input.strip():
+            result = analyze_hash_string(hash_input)
+            msg = f"**{result['verdict']}** — Detected: `{result['algo']}`"
+            if result["level"] == "success":
+                st.success(msg)
+            elif result["level"] == "warning":
+                st.warning(msg)
+            elif result["level"] == "error":
+                st.error(msg)
+            else:
+                st.info(msg)
+
+            st.markdown(f"**Analysis:** {result['detail']}")
+            st.markdown(f"**Recommended Action:** {result['fix']}")
